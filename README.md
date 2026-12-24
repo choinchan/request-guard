@@ -1,0 +1,93 @@
+# request-guard
+
+A small Spring Boot auto-configuration library that keeps a double-clicked or retried POST from running twice.
+Put `@Idempotent` on a method, send an `Idempotency-Key` header, and the business code runs once; repeats get the stored result.
+It was written to practise the problem, not extracted from a production system.
+
+AI 코딩 도구(Claude, Codex)와 함께 만들었습니다.
+
+## 어떤 문제를 푸나
+
+화면에서 "저장" 단추를 두 번 누르거나, 응답이 늦어 클라이언트·프록시가 같은 요청을 다시 보내면 서버는 같은 주문·결제·송장을 두 번 만들 수 있습니다.
+"이미 있는 번호면 거절"을 업무 코드마다 직접 짜면 빠지는 곳이 생기고, 동시에 들어온 두 요청은 확인과 저장 사이에서 둘 다 통과하기 쉽습니다.
+
+이 라이브러리는 요청 머리글의 **멱등 키**(같은 의도의 요청이면 같은 값)를 보고 그 문제를 메서드 한 곳에서 막습니다.
+
+## 쓰는 법
+
+아직 Maven Central 에 올리지 않았습니다. 받아서 설치한 뒤 의존성에 넣습니다.
+
+```bash
+git clone <이 저장소> && cd request-guard && mvn -B install
+```
+
+```xml
+<dependency>
+  <groupId>io.github.choinchan</groupId>
+  <artifactId>request-guard</artifactId>
+  <version>0.1.0</version>
+</dependency>
+```
+
+서블릿 기반 Spring Boot 앱에서 메서드에 애너테이션을 붙입니다(전체 예: `examples/OrderController.java`).
+
+```java
+@PostMapping("/orders")
+@Idempotent
+Receipt place(@RequestBody OrderRequest request) { ... }
+```
+
+클라이언트는 "같은 의도"의 요청마다 같은 키를 보냅니다(보통 화면을 열 때 UUID 를 한 번 만들어 재시도에 재사용).
+
+```
+POST /orders
+Idempotency-Key: 7b2f6c1e-9d1c-4e0a-8f53-1c0d2a7f9b11
+```
+
+설정은 모두 선택입니다(`examples/application.yml`). 주요 항목: `request-guard.header`, `missing-key`(REJECT|ALLOW), `ttl`(기본 24h), `lock-timeout`(기본 60s), `max-response-bytes`(기본 256KB), `store`(MEMORY|JDBC), `jdbc-table`, `initialize-schema`.
+`IdempotencyStore`·`java.time.Clock`·`ScopeResolver` 빈을 직접 등록하면 기본 구현 대신 그것을 씁니다.
+
+필요한 것: Java 21, Spring Boot 4.2.1 계열(AOP 자동 설정 포함 `spring-boot-starter-aspectj` 를 이 라이브러리가 끌어옵니다), 서블릿 API. JDBC 보관소는 `DataSource` 가 하나 있을 때 씁니다.
+
+## 동작 표
+
+같은 키는 "사용자 구분값(기본: 로그인 이름) + 메서드 + 키 값"을 합쳐 해시한 것으로 비교합니다.
+
+| 상황 | 결과 |
+|---|---|
+| 처음 보는 키 | 처리하고 반환값을 JSON 으로 보관 |
+| 같은 키, 같은 내용(인자 JSON 의 SHA-256 이 같음), 처리 끝남 | 처리하지 않고 보관한 반환값을 그대로 돌려줌 |
+| 같은 키, 다른 내용 | 422 |
+| 같은 키, 아직 처리 중 | 409 |
+| 같은 키, 처리는 끝났으나 응답이 `max-response-bytes` 보다 큼 | 409 (처리는 됐고 응답은 보관하지 않았다는 뜻. 업무 코드는 다시 돌지 않음) |
+| 머리글 없음 | `missing-key=REJECT` 면 400, `ALLOW` 면 보호 없이 그냥 처리 |
+| 키 모양이 잘못됨(128자 초과, 허용 문자 밖) | 400 |
+| 업무 코드가 예외를 던짐 | 기록을 지워 같은 키로 다시 시도 가능, 예외는 그대로 전달 |
+| 기록 보관 시간(`ttl`) 지남 | 새 요청으로 처리 |
+| 처리 중 서버가 죽음 | `lock-timeout` 이 지나면 다른 시도가 이어받음 |
+| 사용자만 다르고 키가 같음 | 서로 섞이지 않고 각자 처리 |
+
+## 이렇게 정한 이유
+
+- **업무 번호에 고유 제약만 걸기(주문번호 등)**: 가장 확실하지만 "같은 요청을 다시 보냈다"와 "다른 요청이 우연히 같은 값"을 구별하지 못하고, 이미 처리된 응답을 돌려줄 수도 없습니다. 이 방식은 키와 요청 내용을 함께 봐서 둘을 구분하고(422), 같은 응답을 돌려줍니다.
+- **서블릿 필터에서 응답 본문을 통째로 캐시**: 모든 엔드포인트에 적용되고 본문 바이트를 그대로 재생할 수 있지만, 메서드 단위로 켜고 끌 수 없고 처리 도중 예외로 키를 풀어 주는 판단도 어렵습니다. 여기서는 메서드에 붙이는 애너테이션(AOP)으로 범위를 좁혔고, 대신 상태 코드·응답 머리글은 보관하지 않고 반환값만 보관합니다.
+- **Redis `SETNX` 같은 외부 저장소**: 서버가 여러 대일 때 좋은 선택이지만 운영 부품이 늘어납니다. 보관소를 인터페이스로 두어 필요하면 직접 구현해 꽂을 수 있게 하고, 기본으로는 이미 있는 DB 의 기본 키 제약을 씁니다(동시에 들어온 INSERT 중 하나만 성공).
+
+## 못 하는 것, 약한 곳
+
+- `ResponseEntity` 반환은 지원하지 않습니다(시작할 때가 아니라 호출 때 `IllegalStateException`). 상태 코드·머리글은 재현하지 않습니다.
+- 서블릿 기반만 됩니다(WebFlux 아님). 같은 객체 안에서 자기 메서드를 부르는 호출은 AOP 를 거치지 않아 보호되지 않습니다.
+- 기본 사용자 구분값은 로그인 이름입니다. 로그인이 없으면 모든 요청이 같은 구분값을 쓰므로, 서로 다른 클라이언트가 같은 키를 우연히 쓰면 섞입니다. 이때는 `ScopeResolver` 를 직접 등록해야 합니다.
+- 업무 코드가 끝난 뒤 `complete` 기록이 실패하면(DB 장애 등) 그 키는 `lock-timeout` 동안 409 로 막힙니다. 업무가 한 번 더 도는 것보다 막는 쪽을 택한 것입니다.
+- 인자 비교는 JSON(속성·Map 키 정렬)을 해시한 것입니다. JSON 으로 표현되지 않는 인자는 쓸 수 없고, 순서가 의미 없는 컬렉션(Set 등)은 같은 내용이라도 다르게 보일 수 있습니다.
+- 만료된 기록은 키별로 다시 쓸 때만 지워집니다. JDBC 표 전체 정리는 `JdbcIdempotencyStore#purgeExpired` 를 스케줄러에서 불러야 합니다(메모리 판은 가끔 스스로 정리).
+- JDBC 보관소는 문장마다 자동 커밋입니다. 업무 트랜잭션 안에서 부르지 않도록 AOP 우선순위를 높게 잡았습니다. 표 만들기(`initialize-schema`)는 H2 로만 확인했고, PostgreSQL·MySQL 은 문장이 맞을 것으로 보지만 실행해 보지 않았습니다.
+- 실제 HTTP 서버를 띄운 테스트는 없습니다. 409·422·400 은 `ResponseStatusException` 으로 던지고, Spring MVC 가 상태 코드로 바꾸는 부분은 이 저장소에서 테스트하지 않았습니다.
+
+## 테스트
+
+`mvn -B verify` (Java 21). 총 41개.
+
+- 보관소 계약 8개를 메모리·H2(JDBC) 두 구현에 같이 돌림: 시작/처리 중/내용 불일치, 완료 뒤 재생, 응답 없는 완료, 소유자만 해제, 완료 기록은 해제로 안 지워짐, 만료된 잠금 이어받기와 늦은 옛 시도 무시, 만료, 24개 스레드 동시 시작 중 하나만 성공.
+- 요청 처리 12개를 두 구현에 같이 돌림: 같은 요청 한 번만 처리, 다른 내용 422, 다른 키, 다른 사용자 같은 키, **32개 스레드가 같은 요청을 동시에 보내도 업무 코드가 정확히 한 번**, 예외 뒤 재시도, 만료, 큰 응답(200KB 재생)과 한도 초과, 키 없음·잘못된 키, ResponseEntity 거절.
+- 실제 Boot 자동 설정 경로(imports 파일 → AOP → JDBC 보관소)가 이어지는지 보는 테스트 1개.
