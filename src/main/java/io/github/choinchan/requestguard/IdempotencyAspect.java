@@ -1,0 +1,188 @@
+package io.github.choinchan.requestguard;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JavaType;
+import com.fasterxml.jackson.databind.MapperFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.json.JsonMapper;
+import jakarta.servlet.ServletRequest;
+import jakarta.servlet.ServletResponse;
+import jakarta.servlet.http.HttpServletRequest;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.Principal;
+import java.time.Clock;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.UUID;
+import java.util.regex.Pattern;
+import org.aspectj.lang.ProceedingJoinPoint;
+import org.aspectj.lang.annotation.Around;
+import org.aspectj.lang.annotation.Aspect;
+import org.aspectj.lang.reflect.MethodSignature;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.http.ResponseEntity;
+import org.springframework.validation.Errors;
+import org.springframework.web.context.request.RequestAttributes;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
+import org.springframework.web.server.ResponseStatusException;
+
+/**
+ * {@link Idempotent} 메서드를 감싼다. 업무 트랜잭션 바깥에서 돌도록 우선순위를 높게 잡았다
+ * (보관소 기록이 업무 트랜잭션과 함께 되돌려지지 않게).
+ */
+@Aspect
+@Order(Ordered.HIGHEST_PRECEDENCE + 100)
+public class IdempotencyAspect {
+
+    private static final Pattern KEY_SHAPE = Pattern.compile("[A-Za-z0-9._:~=+-]{1,128}");
+
+    private final IdempotencyStore store;
+    private final RequestGuardProperties props;
+    private final Clock clock;
+    private final ScopeResolver scopeResolver;
+    private final ObjectMapper mapper;
+
+    public IdempotencyAspect(IdempotencyStore store, RequestGuardProperties props, Clock clock,
+                             ScopeResolver scopeResolver, ObjectMapper mapper) {
+        this.store = store;
+        this.props = props;
+        this.clock = clock;
+        this.scopeResolver = scopeResolver;
+        this.mapper = mapper;
+    }
+
+    /** 같은 내용이면 같은 글자열이 나오도록 속성·Map 순서를 고정한 매퍼. */
+    public static ObjectMapper canonicalMapper() {
+        JsonMapper.Builder builder = JsonMapper.builder();
+        builder.findAndAddModules();
+        builder.enable(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY);
+        builder.enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
+        return builder.build();
+    }
+
+    @Around("@annotation(io.github.choinchan.requestguard.Idempotent)")
+    public Object guard(ProceedingJoinPoint pjp) throws Throwable {
+        var method = ((MethodSignature) pjp.getSignature()).getMethod();
+        if (ResponseEntity.class.isAssignableFrom(method.getReturnType())) {
+            throw new IllegalStateException("@Idempotent does not support ResponseEntity return types: "
+                    + method.toGenericString());
+        }
+        HttpServletRequest request = currentRequest();
+
+        String header = request.getHeader(props.getHeader());
+        if (header == null || header.isBlank()) {
+            if (props.getMissingKey() == RequestGuardProperties.MissingKey.ALLOW) {
+                return pjp.proceed();
+            }
+            throw status(400, props.getHeader() + " header is required");
+        }
+        if (header.length() > 128 || !KEY_SHAPE.matcher(header).matches()) {
+            throw status(400, props.getHeader() + " must be 1-128 characters of [A-Za-z0-9._:~=+-]");
+        }
+
+        String key = sha256(scopeResolver.scope(request) + '\0' + method.toGenericString() + '\0' + header);
+        String fingerprint = sha256(argsAsJson(pjp.getArgs()));
+        String owner = UUID.randomUUID().toString();
+        long now = clock.millis();
+
+        IdempotencyStore.Outcome outcome =
+                store.begin(key, fingerprint, owner, now, now + props.getLockTimeout().toMillis());
+        switch (outcome.kind()) {
+            case MISMATCH:
+                throw status(422, "Idempotency key was already used with a different request body");
+            case IN_PROGRESS:
+                throw status(409, "A request with this key is still being processed");
+            case REPLAY:
+                return replay(outcome.response(), method.getGenericReturnType(), method.getReturnType());
+            case STARTED:
+            default:
+                break;
+        }
+
+        Object result;
+        try {
+            result = pjp.proceed();
+        } catch (Throwable failure) {
+            releaseQuietly(key, owner, failure);
+            throw failure;
+        }
+        // 업무는 이미 끝났다. 여기서 보관소가 실패하면 다시 실행되지 않도록 release 하지 않고 잠금 만료를 기다린다.
+        store.complete(key, owner, encode(result), clock.millis() + props.getTtl().toMillis());
+        return result;
+    }
+
+    private Object replay(String json, java.lang.reflect.Type type, Class<?> raw) {
+        if (json == null) {
+            throw status(409, "This request was already processed; its response was too large to keep");
+        }
+        if (raw == void.class || raw == Void.class) {
+            return null;
+        }
+        try {
+            JavaType javaType = mapper.getTypeFactory().constructType(type);
+            return mapper.readValue(json, javaType);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("could not restore the stored response", e);
+        }
+    }
+
+    private String encode(Object result) {
+        try {
+            String json = mapper.writeValueAsString(result);
+            return json.getBytes(StandardCharsets.UTF_8).length > props.getMaxResponseBytes() ? null : json;
+        } catch (JsonProcessingException e) {
+            return null; // 직렬화할 수 없는 응답: 처리 완료만 기록한다.
+        }
+    }
+
+    private String argsAsJson(Object[] args) {
+        List<Object> kept = new ArrayList<>();
+        for (Object arg : args) {
+            if (!(arg instanceof ServletRequest || arg instanceof ServletResponse
+                    || arg instanceof Principal || arg instanceof Errors)) {
+                kept.add(arg);
+            }
+        }
+        try {
+            return mapper.writeValueAsString(kept);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("could not serialize request arguments for @Idempotent", e);
+        }
+    }
+
+    private void releaseQuietly(String key, String owner, Throwable failure) {
+        try {
+            store.release(key, owner);
+        } catch (RuntimeException releaseFailure) {
+            failure.addSuppressed(releaseFailure); // 원래 예외를 가리지 않는다. 잠금은 만료로 풀린다.
+        }
+    }
+
+    private static HttpServletRequest currentRequest() {
+        RequestAttributes attributes = RequestContextHolder.getRequestAttributes();
+        if (attributes instanceof ServletRequestAttributes servlet) {
+            return servlet.getRequest();
+        }
+        throw new IllegalStateException("@Idempotent can only be used inside a servlet request");
+    }
+
+    private static ResponseStatusException status(int code, String reason) {
+        return new ResponseStatusException(HttpStatusCode.valueOf(code), reason);
+    }
+
+    private static String sha256(String text) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}
