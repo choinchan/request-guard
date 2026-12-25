@@ -18,6 +18,9 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Future;
 import java.util.regex.Pattern;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.annotation.Around;
@@ -25,12 +28,14 @@ import org.aspectj.lang.annotation.Aspect;
 import org.aspectj.lang.reflect.MethodSignature;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
+import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpStatusCode;
-import org.springframework.http.ResponseEntity;
 import org.springframework.validation.Errors;
 import org.springframework.web.context.request.RequestAttributes;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
+import org.springframework.web.context.request.async.DeferredResult;
+import org.springframework.web.context.request.async.WebAsyncTask;
 import org.springframework.web.server.ResponseStatusException;
 
 /**
@@ -70,8 +75,8 @@ public class IdempotencyAspect {
     @Around("@annotation(io.github.choinchan.requestguard.Idempotent)")
     public Object guard(ProceedingJoinPoint pjp) throws Throwable {
         var method = ((MethodSignature) pjp.getSignature()).getMethod();
-        if (ResponseEntity.class.isAssignableFrom(method.getReturnType())) {
-            throw new IllegalStateException("@Idempotent does not support ResponseEntity return types: "
+        if (cannotBeStored(method.getReturnType())) {
+            throw new IllegalStateException("@Idempotent does not support ResponseEntity or async return types: "
                     + method.toGenericString());
         }
         HttpServletRequest request = currentRequest();
@@ -116,6 +121,16 @@ public class IdempotencyAspect {
         // 업무는 이미 끝났다. 여기서 보관소가 실패하면 다시 실행되지 않도록 release 하지 않고 잠금 만료를 기다린다.
         store.complete(key, owner, encode(result), clock.millis() + props.getTtl().toMillis());
         return result;
+    }
+
+    /** 상태 코드·머리글이 따로 있거나(HttpEntity) 결과가 나중에 정해지는(비동기) 형식은 값으로 보관할 수 없다. */
+    private static boolean cannotBeStored(Class<?> type) {
+        return HttpEntity.class.isAssignableFrom(type)
+                || Future.class.isAssignableFrom(type)
+                || CompletionStage.class.isAssignableFrom(type)
+                || Callable.class.isAssignableFrom(type)
+                || DeferredResult.class.isAssignableFrom(type)
+                || WebAsyncTask.class.isAssignableFrom(type);
     }
 
     private Object replay(String json, java.lang.reflect.Type type, Class<?> raw) {
