@@ -210,4 +210,36 @@ abstract class GuardContractTest {
             assertEquals(1, f.orders.calls());
         }
     }
+
+    /** MySQL 의 TEXT(64KB)처럼 보관소가 큰 응답을 받아 주지 않는 경우. */
+    @Test
+    void storeRefusingTheResponse_stillRemembersThatTheWorkIsDone() {
+        IdempotencyStore real = newStore();
+        IdempotencyStore small = new IdempotencyStore() {
+            @Override
+            public Outcome begin(String key, String fingerprint, String owner, long now, long lockUntil) {
+                return real.begin(key, fingerprint, owner, now, lockUntil);
+            }
+
+            @Override
+            public void complete(String key, String owner, String response, long expiresAt) {
+                if (response != null && response.length() > 65_535) {
+                    throw new IllegalStateException("Data too long for column 'response'");
+                }
+                real.complete(key, owner, response, expiresAt);
+            }
+
+            @Override
+            public void release(String key, String owner) {
+                real.release(key, owner);
+            }
+        };
+        try (Fixture f = new Fixture(small, Map.of())) {
+            OrderRequest request = new OrderRequest("big", 100_000);
+            assertEquals(200, f.call("alice", "k-col", () -> f.orders.big(request)).status());
+            f.clock.advance(Duration.ofMinutes(5)); // lock-timeout(60초)이 지난 뒤
+            assertEquals(409, f.call("alice", "k-col", () -> f.orders.big(request)).status());
+            assertEquals(1, f.orders.calls());
+        }
+    }
 }
