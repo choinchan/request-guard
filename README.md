@@ -44,10 +44,10 @@ POST /orders
 Idempotency-Key: 7b2f6c1e-9d1c-4e0a-8f53-1c0d2a7f9b11
 ```
 
-설정은 모두 선택입니다(`examples/application.yml`). 주요 항목: `request-guard.header`, `missing-key`(REJECT|ALLOW), `ttl`(기본 24h), `lock-timeout`(기본 60s), `max-response-bytes`(기본 256KB), `store`(MEMORY|JDBC), `jdbc-table`, `initialize-schema`.
+설정은 모두 선택입니다(`examples/application.yml`). 주요 항목: `request-guard.header`, `missing-key`(REJECT|ALLOW), `ttl`(기본 24h), `lock-timeout`(기본 60s), `max-response-bytes`(기본 256KB), `store`(MEMORY|JDBC, 기본 MEMORY), `jdbc-table`, `initialize-schema`.
 `IdempotencyStore`·`java.time.Clock`·`ScopeResolver` 빈을 직접 등록하면 기본 구현 대신 그것을 씁니다.
 
-필요한 것: Java 21, Spring Boot 4.2.1 계열(AOP 자동 설정 포함 `spring-boot-starter-aspectj` 를 이 라이브러리가 끌어옵니다), 서블릿 API. JDBC 보관소는 `DataSource` 가 하나 있을 때 씁니다.
+필요한 것: Java 21, Spring Boot 4.2.1 계열(AOP 자동 설정 포함 `spring-boot-starter-aspectj` 를 이 라이브러리가 끌어옵니다), 서블릿 API. JDBC 보관소는 `store: JDBC` 로 켜고 `DataSource` 가 하나 있어야 합니다.
 
 ## 상황마다 이렇게 됩니다
 
@@ -86,10 +86,11 @@ slf4j 로 남깁니다. `record=` 는 보관소 기본 키(해시)의 앞 12자�
 
 - **업무 번호에 고유 제약만 걸기(주문번호 등)**: 가장 확실하지만 "같은 요청을 다시 보냈다"와 "다른 요청이 우연히 같은 값"을 구별하지 못하고, 이미 처리된 응답을 돌려줄 수도 없습니다. 이 방식은 키와 요청 내용을 함께 봐서 둘을 구분하고(422), 같은 응답을 돌려줍니다.
 - **서블릿 필터에서 응답 본문을 통째로 캐시**: 모든 엔드포인트에 적용되고 본문 바이트를 그대로 재생할 수 있지만, 메서드 단위로 켜고 끌 수 없고 처리 도중 예외로 키를 풀어 주는 판단도 어렵습니다. 여기서는 메서드에 붙이는 애너테이션(AOP)으로 범위를 좁혔고, 대신 상태 코드·응답 머리글은 보관하지 않고 반환값만 보관합니다.
-- **Redis `SETNX` 같은 외부 저장소**: 서버가 여러 대일 때 좋은 선택이지만 운영 부품이 늘어납니다. 보관소를 인터페이스로 두어 필요하면 직접 구현해 꽂을 수 있게 하고, 기본으로는 이미 있는 DB 의 기본 키 제약을 씁니다(동시에 들어온 INSERT 중 하나만 성공).
+- **Redis `SETNX` 같은 외부 저장소**: 서버가 여러 대일 때 좋은 선택이지만 운영 부품이 늘어납니다. 보관소를 인터페이스로 두어 필요하면 직접 구현해 꽂을 수 있게 하고, 서버가 여러 대면 새 부품 없이 이미 있는 DB 를 쓰도록 `store: JDBC` 를 두었습니다(동시에 들어온 INSERT 중 하나만 기본 키 제약을 통과).
 
 ## 못 하는 것, 약한 곳
 
+- **설정하지 않으면 메모리에 보관합니다.** 서버를 다시 켜거나 여러 대로 돌리면 같은 요청을 막지 못합니다. 이때는 `store: JDBC` 가 필요합니다.
 - `ResponseEntity`(`HttpEntity`)와 비동기 반환(`CompletableFuture`, `Callable`, `DeferredResult`, `WebAsyncTask`)은 지원하지 않습니다(시작할 때가 아니라 호출 때 `IllegalStateException`). 상태 코드·머리글은 재현하지 않습니다. 반환 형식을 `Object` 로 적고 실제로는 `ResponseEntity` 나 비동기 값을 돌려주면 처리 완료만 기록되어, 다시 보낸 요청은 409 를 받습니다(비동기 일이 나중에 실패해도 그렇습니다). 스트리밍 반환(`StreamingResponseBody`, `SseEmitter`)과 Reactor 형식은 막아 주지 않으니 쓰지 마세요.
 - 서블릿 기반만 됩니다(WebFlux 아님). 같은 객체 안에서 자기 메서드를 부르는 호출은 AOP 를 거치지 않아 보호되지 않습니다.
 - 기본 사용자 구분값은 로그인 이름입니다. 로그인이 없으면 모든 요청이 같은 구분값을 쓰므로, 서로 다른 클라이언트가 같은 키를 우연히 쓰면 섞입니다. 이때는 `ScopeResolver` 를 직접 등록해야 합니다.
