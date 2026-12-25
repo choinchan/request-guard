@@ -119,8 +119,25 @@ public class IdempotencyAspect {
             throw failure;
         }
         // 업무는 이미 끝났다. 여기서 보관소가 실패하면 다시 실행되지 않도록 release 하지 않고 잠금 만료를 기다린다.
-        store.complete(key, owner, encode(result), clock.millis() + props.getTtl().toMillis());
+        complete(key, owner, encode(result), clock.millis() + props.getTtl().toMillis());
         return result;
+    }
+
+    /** 응답이 커서 보관소가 거절하면(MySQL TEXT 는 64KB) 응답 없이 "처리는 됐음"만이라도 남긴다. */
+    private void complete(String key, String owner, String response, long expiresAt) {
+        try {
+            store.complete(key, owner, response, expiresAt);
+        } catch (RuntimeException failure) {
+            if (response == null) {
+                throw failure;
+            }
+            try {
+                store.complete(key, owner, null, expiresAt);
+            } catch (RuntimeException again) {
+                failure.addSuppressed(again);
+                throw failure;
+            }
+        }
     }
 
     /** 상태 코드·머리글이 따로 있거나(HttpEntity) 결과가 나중에 정해지는(비동기) 형식은 값으로 보관할 수 없다. */
