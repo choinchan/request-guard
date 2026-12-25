@@ -3,6 +3,8 @@ package io.github.choinchan.requestguard;
 import java.util.List;
 import java.util.regex.Pattern;
 import javax.sql.DataSource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 
@@ -13,6 +15,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
  */
 public class JdbcIdempotencyStore implements IdempotencyStore {
 
+    private static final Logger log = LoggerFactory.getLogger(JdbcIdempotencyStore.class);
     private static final Pattern TABLE_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{0,62}");
     private static final String IN_PROGRESS = "IN_PROGRESS";
     private static final String DONE = "DONE";
@@ -46,7 +49,12 @@ public class JdbcIdempotencyStore implements IdempotencyStore {
     @Override
     public Outcome begin(String key, String fingerprint, String owner, long nowMillis, long lockUntilMillis) {
         for (int attempt = 0; attempt < 3; attempt++) {
-            jdbc.update("DELETE FROM " + table + " WHERE idem_key = ? AND expires_at <= ?", key, nowMillis);
+            int cleared = jdbc.update("DELETE FROM " + table + " WHERE idem_key = ? AND expires_at <= ?",
+                    key, nowMillis);
+            if (cleared > 0) {
+                log.info("idempotency expired record cleared record={}: its ttl passed, or an earlier attempt is slow"
+                        + " or died, the work runs again", IdempotencyAspect.shortKey(key));
+            }
             try {
                 jdbc.update("INSERT INTO " + table
                                 + " (idem_key, fingerprint, owner_token, status, response, expires_at)"
@@ -79,9 +87,13 @@ public class JdbcIdempotencyStore implements IdempotencyStore {
 
     @Override
     public void complete(String key, String owner, String response, long expiresAtMillis) {
-        jdbc.update("UPDATE " + table + " SET status = ?, response = ?, expires_at = ?"
+        int stored = jdbc.update("UPDATE " + table + " SET status = ?, response = ?, expires_at = ?"
                         + " WHERE idem_key = ? AND owner_token = ?",
                 response == null ? DONE_EMPTY : DONE, response == null ? "" : response, expiresAtMillis, key, owner);
+        if (stored == 0) {
+            log.warn("idempotency result dropped record={}: the lock expired and the record was taken over or purged,"
+                    + " work may run twice", IdempotencyAspect.shortKey(key));
+        }
     }
 
     @Override

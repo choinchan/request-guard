@@ -2,10 +2,13 @@ package io.github.choinchan.requestguard;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** 한 프로세스 안에서만 유효한 보관소. 서버가 여러 대이거나 재시작 뒤에도 막으려면 JDBC 판을 쓴다. */
 public class MemoryIdempotencyStore implements IdempotencyStore {
 
+    private static final Logger log = LoggerFactory.getLogger(MemoryIdempotencyStore.class);
     private static final int PURGE_EVERY = 1024;
 
     private record Row(String fingerprint, String owner, boolean done, String response, long expiresAt) {
@@ -22,6 +25,11 @@ public class MemoryIdempotencyStore implements IdempotencyStore {
         Outcome[] result = new Outcome[1];
         rows.compute(key, (k, cur) -> {
             if (cur == null || cur.expiresAt() <= nowMillis) {
+                if (cur != null) {
+                    log.info("idempotency expired record cleared record={}: {}, the work runs again",
+                            IdempotencyAspect.shortKey(key),
+                            cur.done() ? "its ttl passed" : "an earlier attempt is slow or died");
+                }
                 result[0] = Outcome.started();
                 return new Row(fingerprint, owner, false, null, lockUntilMillis);
             }
@@ -39,8 +47,12 @@ public class MemoryIdempotencyStore implements IdempotencyStore {
 
     @Override
     public void complete(String key, String owner, String response, long expiresAtMillis) {
-        rows.computeIfPresent(key, (k, cur) ->
+        Row kept = rows.computeIfPresent(key, (k, cur) ->
                 cur.owner().equals(owner) ? new Row(cur.fingerprint(), owner, true, response, expiresAtMillis) : cur);
+        if (kept == null || !kept.owner().equals(owner)) {
+            log.warn("idempotency result dropped record={}: the lock expired and the record was taken over or purged,"
+                    + " work may run twice", IdempotencyAspect.shortKey(key));
+        }
     }
 
     @Override
