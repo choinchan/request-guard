@@ -106,6 +106,12 @@ final class TestSupport {
             calls.incrementAndGet();
             return ResponseEntity.ok("no");
         }
+
+        @Idempotent
+        public java.util.concurrent.CompletableFuture<String> later(OrderRequest request) {
+            calls.incrementAndGet();
+            return new java.util.concurrent.CompletableFuture<>();
+        }
     }
 
     @Configuration

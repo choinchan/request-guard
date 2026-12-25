@@ -193,4 +193,12 @@ abstract class GuardContractTest {
             assertEquals(0, f.orders.calls());
         }
     }
+
+    @Test
+    void asyncReturnType_isRefusedLoudly() {
+        try (Fixture f = start(Map.of())) {
+            assertThrows(IllegalStateException.class, () -> f.call("alice", "k-async", () -> f.orders.later(PEN)));
+            assertEquals(0, f.orders.calls());
+        }
+    }
 }
