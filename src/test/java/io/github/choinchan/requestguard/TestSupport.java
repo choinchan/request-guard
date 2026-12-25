@@ -112,6 +112,12 @@ final class TestSupport {
             calls.incrementAndGet();
             return new java.util.concurrent.CompletableFuture<>();
         }
+
+        @Idempotent
+        public Object hiddenEntity(OrderRequest request) {
+            calls.incrementAndGet();
+            return ResponseEntity.status(201).body("made");
+        }
     }
 
     @Configuration

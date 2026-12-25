@@ -201,4 +201,13 @@ abstract class GuardContractTest {
             assertEquals(0, f.orders.calls());
         }
     }
+
+    @Test
+    void responseEntityBehindObjectReturnType_isNotReplayedAsAnotherShape() {
+        try (Fixture f = start(Map.of())) {
+            assertEquals(200, f.call("alice", "k-hidden", () -> f.orders.hiddenEntity(PEN)).status());
+            assertEquals(409, f.call("alice", "k-hidden", () -> f.orders.hiddenEntity(PEN)).status());
+            assertEquals(1, f.orders.calls());
+        }
+    }
 }

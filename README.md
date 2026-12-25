@@ -73,7 +73,7 @@ Idempotency-Key: 7b2f6c1e-9d1c-4e0a-8f53-1c0d2a7f9b11
 
 ## 못 하는 것, 약한 곳
 
-- `ResponseEntity`(`HttpEntity`)와 비동기 반환(`CompletableFuture`, `Callable`, `DeferredResult`, `WebAsyncTask`)은 지원하지 않습니다(시작할 때가 아니라 호출 때 `IllegalStateException`). 상태 코드·머리글은 재현하지 않습니다. 스트리밍 반환(`StreamingResponseBody`, `SseEmitter`)과 Reactor 형식은 막아 주지 않으니 쓰지 마세요.
+- `ResponseEntity`(`HttpEntity`)와 비동기 반환(`CompletableFuture`, `Callable`, `DeferredResult`, `WebAsyncTask`)은 지원하지 않습니다(시작할 때가 아니라 호출 때 `IllegalStateException`). 상태 코드·머리글은 재현하지 않습니다. 반환 형식을 `Object` 로 적고 실제로는 `ResponseEntity` 나 비동기 값을 돌려주면 처리 완료만 기록되어, 다시 보낸 요청은 409 를 받습니다(비동기 일이 나중에 실패해도 그렇습니다). 스트리밍 반환(`StreamingResponseBody`, `SseEmitter`)과 Reactor 형식은 막아 주지 않으니 쓰지 마세요.
 - 서블릿 기반만 됩니다(WebFlux 아님). 같은 객체 안에서 자기 메서드를 부르는 호출은 AOP 를 거치지 않아 보호되지 않습니다.
 - 기본 사용자 구분값은 로그인 이름입니다. 로그인이 없으면 모든 요청이 같은 구분값을 쓰므로, 서로 다른 클라이언트가 같은 키를 우연히 쓰면 섞입니다. 이때는 `ScopeResolver` 를 직접 등록해야 합니다.
 - **업무가 `lock-timeout`(기본 60초)보다 오래 걸리면 두 번 돌 수 있습니다.** 서버가 죽은 것과 느린 것을 구별하지 못해, 시간이 지나면 다음 시도가 이어받습니다. `lock-timeout` 은 가장 느린 업무보다 길게 잡아야 합니다.
@@ -85,9 +85,9 @@ Idempotency-Key: 7b2f6c1e-9d1c-4e0a-8f53-1c0d2a7f9b11
 
 ## 테스트
 
-`mvn -B verify` (Java 21). 총 47개.
+`mvn -B verify` (Java 21). 총 49개.
 
 - 보관소 계약 8개를 메모리·H2(JDBC) 두 구현에 같이 돌림: 시작/처리 중/내용 불일치, 완료 뒤 재생, 응답 없는 완료, 소유자만 해제, 완료 기록은 해제로 안 지워짐, 만료된 잠금 이어받기와 늦은 옛 시도 무시, 만료, 24개 스레드 동시 시작 중 하나만 성공.
-- 요청 처리 13개를 두 구현에 같이 돌림: 같은 요청 한 번만 처리, 다른 내용 422, 다른 키, 다른 사용자 같은 키, **32개 스레드가 같은 요청을 동시에 보내도 업무 코드가 정확히 한 번**, 예외 뒤 재시도, 만료, 큰 응답(200KB 재생)과 한도 초과, 키 없음·잘못된 키, ResponseEntity·비동기 반환 거절.
+- 요청 처리 14개를 두 구현에 같이 돌림: 같은 요청 한 번만 처리, 다른 내용 422, 다른 키, 다른 사용자 같은 키, **32개 스레드가 같은 요청을 동시에 보내도 업무 코드가 정확히 한 번**, 예외 뒤 재시도, 만료, 큰 응답(200KB 재생)과 한도 초과, 키 없음·잘못된 키, ResponseEntity·비동기 반환 거절.
 - 실제 HTTP 서버를 띄워 보는 4개: 같은 요청의 본문이 같고 한 번만 처리, 422, 400, 처리 중 409 와 `lock-timeout` 을 넘긴 업무가 두 번 도는 한계.
 - 실제 Boot 자동 설정 경로(imports 파일 → AOP → JDBC 보관소)가 이어지는지 보는 테스트 1개.

@@ -149,6 +149,9 @@ public class IdempotencyAspect {
     }
 
     private String encode(Object result) {
+        if (result != null && cannotBeStored(result.getClass())) {
+            return null; // 선언은 Object 인데 실제로는 ResponseEntity 등: 처리 완료만 기록한다.
+        }
         try {
             String json = mapper.writeValueAsString(result);
             return json.getBytes(StandardCharsets.UTF_8).length > props.getMaxResponseBytes() ? null : json;
